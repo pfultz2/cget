@@ -1,5 +1,5 @@
 recursive-include cget *.py
 recursive-include cget/cmake *.cmake
-include README
+include README.md
 include LICENSE
 include requirements.txt

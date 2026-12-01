@@ -23,13 +23,14 @@ setup(
     version=get_version("cget"),
     url='https://github.com/pfultz2/cget',
     license='boost',
-    description='Cmake package retrieval',
+    description='C++ package retrieval',
+    long_description=open('README.md').read(),
+    long_description_content_type='text/markdown',
     author='Paul Fultz II',
     author_email='pfultz2@yahoo.com',
     packages=find_packages(),
-    package_data={'cmake': ['*.cmake']},
+    package_data={'cget': ['cmake/*.cmake']},
     install_requires=project_requirements,
-    include_package_data=True,
     entry_points={
         'console_scripts': [
             'cget = cget.cli:cli',
