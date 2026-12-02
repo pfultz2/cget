@@ -1218,7 +1218,7 @@ class TestCmdWindow:
 
     def test_success_hides_output(self, capfd):
         with mock.patch.object(util.display, 'can_show_window', return_value=True):
-            with mock.patch.object(util.display.OutputWindow, 'refresh_interval', 0.01):
+            with mock.patch.object(util.display.OutputWindow, 'refresh_per_second', 100):
                 result = util.cmd(["sh", "-c", "echo out; echo err >&2; sleep 0.2"], window_height=20)
         assert result == (None, None)
         captured = capfd.readouterr()
@@ -1227,13 +1227,14 @@ class TestCmdWindow:
         assert captured.err == ""
 
     def test_window_redraws_in_place(self, capfd, monkeypatch):
-        monkeypatch.setattr(util.display.OutputWindow, 'refresh_interval', 60)
+        monkeypatch.setattr(util.display.OutputWindow, 'refresh_per_second', 0.01)
         with util.display.OutputWindow(height=3) as window:
+            assert isinstance(window.live, util.display.AnsiLive)
             window.write("line1\nline2\n")
-            window.draw()
+            window.live.refresh()
             first = capfd.readouterr().out
             window.write("line3\nline4\nline5")
-            window.draw()
+            window.live.refresh()
             second = capfd.readouterr().out
         last = capfd.readouterr().out
         assert self.screen_lines(first) == ["line1", "line2"]
@@ -1242,6 +1243,37 @@ class TestCmdWindow:
         # Erasing lines before they are rewritten makes the window flicker
         assert "\x1b[2K" not in first + second
         assert "\x1b[J" not in second[:second.index("line5")]
+
+    def ansi_live(self, lines, **kwargs):
+        return util.display.AnsiLive(get_renderable=lambda: "\n".join(lines), console=util.display.console,
+                                     refresh_per_second=0.01, **kwargs)
+
+    def test_ansi_live_covers_longer_lines(self, capfd):
+        lines = ["a long line", "second"]
+        with self.ansi_live(lines, transient=True) as live:
+            live.refresh()
+            lines[:] = ["short"]
+            live.refresh()
+            assert self.screen_lines(capfd.readouterr().out) == ["short"]
+
+    def test_ansi_live_skips_unchanged_frame(self, capfd):
+        with self.ansi_live(["line"], transient=True) as live:
+            live.refresh()
+            capfd.readouterr()
+            live.refresh()
+            assert capfd.readouterr().out == ""
+
+    def test_ansi_live_transient_removes_output(self, capfd):
+        with self.ansi_live(["line"], transient=True) as live:
+            live.refresh()
+        assert self.screen_lines(capfd.readouterr().out) == []
+
+    def test_ansi_live_keeps_output_when_not_transient(self, capfd):
+        lines = ["first"]
+        with self.ansi_live(lines) as live:
+            live.refresh()
+            lines[:] = ["last"]
+        assert self.screen_lines(capfd.readouterr().out) == ["last"]
 
     def test_failure_prints_all_output(self, capfd):
         script = "for i in $(seq 1 50); do echo line$i; done; echo err >&2; exit 1"
@@ -1256,8 +1288,8 @@ class TestCmdWindow:
     def test_legacy_windows_console_uses_live(self, capfd, monkeypatch):
         monkeypatch.setattr(util.display.console, 'legacy_windows', True)
         with util.display.OutputWindow(height=3) as window:
+            assert isinstance(window.live, util.display.Live)
             assert window.live.is_started
-            assert not window.thread.is_alive()
             window.write("line1\n")
         assert not window.live.is_started
         assert "\x1b" not in capfd.readouterr().out

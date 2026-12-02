@@ -79,64 +79,87 @@ BEGIN_SYNC = '\x1b[?2026h'
 END_SYNC = '\x1b[?2026l'
 
 
+class AnsiLive:
+    """A replacement for rich.live.Live that doesn't flicker.
+
+    rich.live.Live erases every line before redrawing it. This overwrites the
+    lines in place instead, which needs a terminal that supports ANSI escape codes.
+    """
+    def __init__(self, get_renderable, console, refresh_per_second=4, transient=False):
+        self.get_renderable = get_renderable
+        self.console = console
+        self.refresh_per_second = refresh_per_second
+        self.transient = transient
+        self.frame = ''
+        self.lock = threading.Lock()
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *args):
+        self.stop()
+
+    def start(self):
+        self.console.show_cursor(False)
+        self.thread.start()
+
+    def stop(self):
+        self.stopped.set()
+        self.thread.join()
+        if self.transient:
+            self.emit(self.move_to_top() + ERASE_BELOW)
+            self.frame = ''
+        else:
+            self.refresh()
+        self.console.show_cursor(True)
+
+    def run(self):
+        while not self.stopped.wait(1.0 / self.refresh_per_second):
+            self.refresh()
+
+    def emit(self, codes):
+        self.console.file.write(codes)
+        self.console.file.flush()
+
+    def move_to_top(self):
+        height = self.frame.count('\n')
+        if height == 0: return '\r'
+        return '\r\x1b[{}A'.format(height)
+
+    def refresh(self):
+        with self.lock:
+            with self.console.capture() as capture:
+                # Pad the lines to the full width so they cover what was drawn before
+                self.console.print(Padding(self.get_renderable(), 0))
+            frame = capture.get()
+            if frame == self.frame: return
+            self.emit(BEGIN_SYNC + self.move_to_top() + frame + ERASE_BELOW + END_SYNC)
+            self.frame = frame
+
+
 class OutputWindow:
     indent = 4
-
-    refresh_interval = 0.1
+    refresh_per_second = 10
 
     def __init__(self, height):
         self.height = height
         self.lines = []
         self.current = ''
         self.overwrite = False
-        self.dirty = False
-        self.drawn = 0
-        self.stopped = threading.Event()
-        self.thread = threading.Thread(target=self.refresh, daemon=True)
-        self.live = None
-        # Legacy Windows consoles don't support the escape codes that draw writes
-        if console.legacy_windows:
-            self.live = Live(get_renderable=self.render, console=console, transient=True, refresh_per_second=10)
+        # Legacy Windows consoles don't support the escape codes that AnsiLive writes
+        live = Live if console.legacy_windows else AnsiLive
+        self.live = live(get_renderable=self.render, console=console, transient=True,
+                         refresh_per_second=self.refresh_per_second)
 
     def __enter__(self):
-        if self.live:
-            self.live.start()
-        else:
-            console.show_cursor(False)
-            self.thread.start()
+        self.live.start()
         return self
 
     def __exit__(self, *args):
-        if self.live:
-            self.live.stop()
-            return
-        self.stopped.set()
-        self.thread.join()
-        self.emit(self.move_to_top() + ERASE_BELOW)
-        self.drawn = 0
-        console.show_cursor(True)
-
-    def refresh(self):
-        while not self.stopped.wait(self.refresh_interval):
-            if self.dirty: self.draw()
-
-    def emit(self, codes):
-        console.file.write(codes)
-        console.file.flush()
-
-    def move_to_top(self):
-        if self.drawn == 0: return '\r'
-        return '\r\x1b[{}A'.format(self.drawn)
-
-    def draw(self):
-        self.dirty = False
-        with console.capture() as capture:
-            console.print(self.render())
-        frame = capture.get()
-        # rich.live erases every line before redrawing, which flickers. The
-        # lines are padded to the full width, so they can be overwritten instead.
-        self.emit(BEGIN_SYNC + self.move_to_top() + frame + ERASE_BELOW + END_SYNC)
-        self.drawn = frame.count('\n')
+        self.live.stop()
 
     def terminal_size(self):
         return console.height, max(1, console.width - self.indent)
@@ -155,7 +178,6 @@ class OutputWindow:
                     self.current = ''
                     self.overwrite = False
                 self.current += part
-        self.dirty = True
 
     def all_lines(self):
         if self.current: return self.lines + [self.current]
