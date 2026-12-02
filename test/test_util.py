@@ -1189,6 +1189,90 @@ class TestCheckHashAdditional:
         assert util.check_hash(str(f), "SHA256:" + h) is True
 
 
+# ── cmd window ───────────────────────────────────────────────────────────────
+
+@pytest.mark.skipif(os.name != 'posix', reason="posix only")
+class TestCmdWindow:
+    def test_success_hides_output(self, capfd):
+        with mock.patch.object(util.display, 'can_show_window', return_value=True):
+            result = util.cmd(["sh", "-c", "echo out; echo err >&2"], window_height=20)
+        assert result == (None, None)
+        captured = capfd.readouterr()
+        assert "out" not in captured.out + captured.err
+        assert "err" not in captured.out + captured.err
+
+    def test_failure_prints_all_output(self, capfd):
+        script = "for i in $(seq 1 50); do echo line$i; done; echo err >&2; exit 1"
+        with mock.patch.object(util.display, 'can_show_window', return_value=True):
+            with pytest.raises(util.BuildError, match="Command failed"):
+                util.cmd(["sh", "-c", script], window_height=20)
+        out = capfd.readouterr().out
+        assert "line1\n" in out
+        assert "line50\n" in out
+        assert "err\n" in out
+
+    def test_not_used_without_terminal(self, capfd):
+        with mock.patch.object(util.display, 'can_show_window', return_value=False):
+            util.cmd(["sh", "-c", "echo out"], window_height=20)
+        assert "out" in capfd.readouterr().out
+
+    def test_not_used_with_zero_height(self, capfd):
+        with mock.patch.object(util.display, 'can_show_window', return_value=True):
+            util.cmd(["sh", "-c", "echo out"], window_height=0)
+        assert "out" in capfd.readouterr().out
+
+    def test_height_passed_to_window(self):
+        with mock.patch.object(util.display, 'can_show_window', return_value=True):
+            with mock.patch.object(util.display, 'OutputWindow', wraps=util.display.OutputWindow) as window:
+                util.cmd(["true"], window_height=5)
+        window.assert_called_once_with(5)
+
+    def test_not_used_with_capture(self):
+        with mock.patch.object(util.display, 'can_show_window', return_value=True):
+            out, _ = util.cmd(["echo", "hello"], capture="out", window_height=20)
+        assert b"hello" in out
+
+    def test_command_sees_terminal(self, capfd):
+        with mock.patch.object(util.display, 'can_show_window', return_value=True):
+            with pytest.raises(util.BuildError):
+                util.cmd(["sh", "-c", "test -t 1 && test -t 2 && echo istty; exit 1"], window_height=20)
+        assert "istty" in capfd.readouterr().out
+
+    def test_pipe_fallback_without_pty(self, capfd):
+        with mock.patch.object(util.display, 'can_show_window', return_value=True):
+            with mock.patch.object(util, 'pty', None):
+                with pytest.raises(util.BuildError):
+                    util.cmd(["sh", "-c", "test -t 1 || echo notty; echo err >&2; exit 1"], window_height=20)
+        out = capfd.readouterr().out
+        assert "notty\n" in out
+        assert "err\n" in out
+
+    def test_window_carriage_return_overwrites_line(self):
+        window = util.display.OutputWindow(height=20)
+        window.write("10%\r50%")
+        assert window.all_lines() == ["50%"]
+        window.write("\r100%\r")
+        window.write("\ndone\r\n")
+        assert window.all_lines() == ["100%", "done"]
+
+    def test_window_keeps_colors(self):
+        window = util.display.OutputWindow(height=20)
+        window.write("\x1b[31merror\x1b[0m: bad\x1b[K\n")
+        text = window.render().renderable
+        assert text.plain == "error: bad"
+        assert text.spans[0].style.color.number == 1
+
+    def test_window_renders_last_lines(self):
+        window = util.display.OutputWindow(height=3)
+        for i in range(10):
+            window.write("line{}\n".format(i))
+        window.write("partial")
+        with util.display.console.capture() as capture:
+            util.display.console.print(window.render())
+        lines = capture.get().split()
+        assert lines == ["line8", "line9", "partial"]
+
+
 # ── Commander (additional) ──────────────────────────────────────────────────
 
 class TestCommanderAdditional:

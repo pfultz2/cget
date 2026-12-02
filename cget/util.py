@@ -1,4 +1,9 @@
-import click, os, sys, shutil, json, six, hashlib, ssl
+import click, os, sys, shutil, json, six, hashlib, ssl, codecs, errno, struct
+
+try:
+    import pty, fcntl, termios
+except ImportError:
+    pty = None
 
 if sys.version_info[0] < 3:
     try:
@@ -355,8 +360,53 @@ def yield_from(f):
         return flat(f(*args, **kwargs))
     return g
 
-def cmd(args, env=None, capture=None, **kwargs):
+def popen_pty(args, size, **kwargs):
+    master, slave = pty.openpty()
+    try:
+        rows, columns = size
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, columns, 0, 0))
+        child = subprocess.Popen(args, stdout=slave, stderr=slave, **kwargs)
+    except:
+        os.close(master)
+        raise
+    finally:
+        os.close(slave)
+    return child, os.fdopen(master, 'rb', buffering=0)
+
+def popen_pipe(args, **kwargs):
+    child = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0, **kwargs)
+    return child, child.stdout
+
+def read_chunks(f):
+    while True:
+        try:
+            data = f.read(65536)
+        except OSError as e:
+            # Linux reports EIO on a pty once the child has closed its end
+            if e.errno != errno.EIO: raise
+            return
+        if not data: return
+        yield data
+
+def cmd_window(args, env, height, **kwargs):
+    with display.OutputWindow(height) as window:
+        # A pty keeps the colors that tools only emit when writing to a terminal
+        if pty: child, output = popen_pty(args, window.terminal_size(), env=env, **kwargs)
+        else: child, output = popen_pipe(args, env=env, **kwargs)
+        decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+        with output:
+            for data in read_chunks(output):
+                window.write(decoder.decode(data))
+        child.wait()
+    if child.returncode != 0:
+        window.print_all()
+        raise BuildError(msg='Command failed: ' + str(args), data=env)
+    return (None, None)
+
+def cmd(args, env=None, capture=None, window_height=0, **kwargs):
     e = merge(os.environ, env)
+    if window_height > 0 and not capture and display.can_show_window():
+        return cmd_window(args, e, window_height, **kwargs)
     c = capture or ''
     stdout = None
     stderr = None

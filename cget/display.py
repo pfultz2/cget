@@ -1,10 +1,15 @@
+import re
+
 from rich.console import Console
+from rich.live import Live
+from rich.padding import Padding
 from rich.progress import (
     Progress, BarColumn, DownloadColumn, TransferSpeedColumn,
     TimeRemainingColumn, TextColumn, SpinnerColumn
 )
 from rich.prompt import Confirm
 from rich.table import Table
+from rich.text import Text
 from rich.theme import Theme
 
 theme = Theme({
@@ -62,6 +67,59 @@ def create_download_progress():
         TimeRemainingColumn(),
         console=console,
     )
+
+
+def can_show_window():
+    return console.is_terminal and not console.is_dumb_terminal
+
+
+class OutputWindow:
+    indent = 4
+
+    def __init__(self, height):
+        self.height = height
+        self.lines = []
+        self.current = ''
+        self.overwrite = False
+        self.live = Live(get_renderable=self.render, console=console, transient=True, refresh_per_second=10)
+
+    def __enter__(self):
+        self.live.start()
+        return self
+
+    def __exit__(self, *args):
+        self.live.stop()
+
+    def terminal_size(self):
+        return console.height, max(1, console.width - self.indent)
+
+    def write(self, text):
+        for part in re.split('([\r\n])', text):
+            if part == '\n':
+                self.lines.append(self.current)
+                self.current = ''
+                self.overwrite = False
+            elif part == '\r':
+                # Applied when more text arrives, so that '\r\n' keeps the line
+                self.overwrite = True
+            elif part:
+                if self.overwrite:
+                    self.current = ''
+                    self.overwrite = False
+                self.current += part
+
+    def all_lines(self):
+        if self.current: return self.lines + [self.current]
+        return self.lines
+
+    def render(self):
+        height = max(1, min(self.height, console.height - 2))
+        text = Text('\n', no_wrap=True, overflow='ellipsis').join(
+            Text.from_ansi(line) for line in self.all_lines()[-height:])
+        return Padding(text, (0, 0, 0, self.indent), style='dim')
+
+    def print_all(self):
+        console.print(Text('\n').join(Text.from_ansi(line) for line in self.all_lines()), soft_wrap=True)
 
 
 def confirm(msg):

@@ -33,6 +33,10 @@ class Builder:
             return 'Makefiles' in generator and 'NMake' not in generator
         return os.path.exists(self.get_build_path('Makefile'))
 
+    def window_height(self, height=20):
+        if self.prefix.verbose: return 0
+        return height
+
     def cmake(self, options=None, use_toolchain=False, **kwargs):
         if use_toolchain: return self.prefix.cmd.cmake(options=util.merge({'-DCMAKE_TOOLCHAIN_FILE': self.prefix.toolchain}, options), **kwargs)
         else: return self.prefix.cmd.cmake(options=options, **kwargs)
@@ -82,7 +86,7 @@ class Builder:
         args.extend(['-DCMAKE_BUILD_TYPE={}'.format(variant or 'Release')])
         if install_prefix is not None: args.extend(['-DCMAKE_INSTALL_PREFIX=' + install_prefix])
         try:
-            self.cmake(args=args, cwd=self.build_dir, use_toolchain=True)
+            self.cmake(args=args, cwd=self.build_dir, use_toolchain=True, window_height=self.window_height())
         except:
             self.show_logs()
             raise
@@ -100,7 +104,7 @@ class Builder:
         if self.is_make_generator(): 
             args.extend(['--', '-j', str(multiprocessing.cpu_count())])
             if self.prefix.verbose: args.append('VERBOSE=1')
-        self.cmake(args=args, cwd=cwd)
+        self.cmake(args=args, cwd=cwd, window_height=self.window_height())
 
     def test(self, variant=None):
         display.phase("Testing")
@@ -108,4 +112,4 @@ class Builder:
             self.build(target='check', variant=variant or 'Release')
         else:
             self.prefix.cmd.ctest((self.prefix.verbose and ['-VV'] or []) + ['-C', variant] +
-                                  ['-j', str(multiprocessing.cpu_count())] + ['--output-on-failure'], cwd=self.build_dir)
+                                  ['-j', str(multiprocessing.cpu_count())] + ['--output-on-failure'], cwd=self.build_dir, window_height=self.window_height())
