@@ -116,7 +116,7 @@ class OutputWindow:
         height = max(1, min(self.height, console.height - 2))
         text = Text('\n', no_wrap=True, overflow='ellipsis').join(
             Text.from_ansi(line) for line in self.all_lines()[-height:])
-        return Padding(text, (0, 0, 0, self.indent), style='dim')
+        return Padding(text, (0, 0, 0, self.indent))
 
     def print_all(self):
         console.print(Text('\n').join(Text.from_ansi(line) for line in self.all_lines()), soft_wrap=True)
