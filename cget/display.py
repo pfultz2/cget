@@ -140,6 +140,10 @@ class AnsiLive:
             self.frame = frame
 
 
+def ansi_text(lines, **kwargs):
+    return Text('\n', **kwargs).join(Text.from_ansi(line) for line in lines)
+
+
 class OutputWindow:
     indent = 4
     refresh_per_second = 10
@@ -185,12 +189,15 @@ class OutputWindow:
 
     def render(self):
         height = max(1, min(self.height, console.height - 2))
-        text = Text('\n', no_wrap=True, overflow='ellipsis').join(
-            Text.from_ansi(line) for line in self.all_lines()[-height:])
-        return Padding(text, (0, 0, 0, self.indent))
+        lines = self.lines[-height:]
+        if self.current: lines = (lines + [self.current])[-height:]
+        return Padding(ansi_text(lines, no_wrap=True, overflow='ellipsis'), (0, 0, 0, self.indent))
 
     def print_all(self):
-        console.print(Text('\n').join(Text.from_ansi(line) for line in self.all_lines()), soft_wrap=True)
+        lines = self.all_lines()
+        # Printed in batches so a large output isn't rendered in memory all at once
+        for i in range(0, len(lines), 1000):
+            console.print(ansi_text(lines[i:i + 1000]), soft_wrap=True)
 
 
 def confirm(msg):

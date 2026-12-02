@@ -398,23 +398,24 @@ def cmd_window(args, env, height, **kwargs):
             for data in read_chunks(output):
                 window.write(decoder.decode(data))
         child.wait()
-    if child.returncode != 0:
-        window.print_all()
-        raise BuildError(msg='Command failed: ' + str(args), data=env)
-    return (None, None)
+    if child.returncode != 0: window.print_all()
+    return child.returncode
 
 def cmd(args, env=None, capture=None, window_height=0, **kwargs):
     e = merge(os.environ, env)
+    out = (None, None)
     if window_height > 0 and not capture and display.can_show_window():
-        return cmd_window(args, e, window_height, **kwargs)
-    c = capture or ''
-    stdout = None
-    stderr = None
-    if c == 'out' or c == 'all': stdout = subprocess.PIPE
-    if c == 'err' or c == 'all': stderr = subprocess.PIPE
-    child = subprocess.Popen(args, stdout=stdout, stderr=stderr, env=e, **kwargs)
-    out = child.communicate()
-    if child.returncode != 0:
+        returncode = cmd_window(args, e, window_height, **kwargs)
+    else:
+        c = capture or ''
+        stdout = None
+        stderr = None
+        if c == 'out' or c == 'all': stdout = subprocess.PIPE
+        if c == 'err' or c == 'all': stderr = subprocess.PIPE
+        child = subprocess.Popen(args, stdout=stdout, stderr=stderr, env=e, **kwargs)
+        out = child.communicate()
+        returncode = child.returncode
+    if returncode != 0:
         raise BuildError(msg='Command failed: ' + str(args), data=e)
     return out
 

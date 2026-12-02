@@ -1216,10 +1216,13 @@ class TestCmdWindow:
                 col += len(token)
         return [line.strip() for line in rows if line.strip()]
 
-    def test_success_hides_output(self, capfd):
-        with mock.patch.object(util.display, 'can_show_window', return_value=True):
-            with mock.patch.object(util.display.OutputWindow, 'refresh_per_second', 100):
-                result = util.cmd(["sh", "-c", "echo out; echo err >&2; sleep 0.2"], window_height=20)
+    @pytest.fixture
+    def show_window(self, monkeypatch):
+        monkeypatch.setattr(util.display, 'can_show_window', lambda: True)
+
+    def test_success_hides_output(self, capfd, monkeypatch, show_window):
+        monkeypatch.setattr(util.display.OutputWindow, 'refresh_per_second', 100)
+        result = util.cmd(["sh", "-c", "echo out; echo err >&2; sleep 0.2"], window_height=20)
         assert result == (None, None)
         captured = capfd.readouterr()
         assert "out" in captured.out
@@ -1275,11 +1278,10 @@ class TestCmdWindow:
             lines[:] = ["last"]
         assert self.screen_lines(capfd.readouterr().out) == ["last"]
 
-    def test_failure_prints_all_output(self, capfd):
+    def test_failure_prints_all_output(self, capfd, show_window):
         script = "for i in $(seq 1 50); do echo line$i; done; echo err >&2; exit 1"
-        with mock.patch.object(util.display, 'can_show_window', return_value=True):
-            with pytest.raises(util.BuildError, match="Command failed"):
-                util.cmd(["sh", "-c", script], window_height=20)
+        with pytest.raises(util.BuildError, match="Command failed"):
+            util.cmd(["sh", "-c", script], window_height=20)
         out = capfd.readouterr().out
         assert "line1\n" in out
         assert "line50\n" in out
@@ -1294,50 +1296,50 @@ class TestCmdWindow:
         assert not window.live.is_started
         assert "\x1b" not in capfd.readouterr().out
 
-    def test_legacy_windows_console_failure_prints_all_output(self, capfd, monkeypatch):
+    def test_legacy_windows_console_failure_prints_all_output(self, capfd, monkeypatch, show_window):
         monkeypatch.setattr(util.display.console, 'legacy_windows', True)
-        with mock.patch.object(util.display, 'can_show_window', return_value=True):
-            with pytest.raises(util.BuildError):
-                util.cmd(["sh", "-c", "echo out; exit 1"], window_height=20)
+        with pytest.raises(util.BuildError):
+            util.cmd(["sh", "-c", "echo out; exit 1"], window_height=20)
         out = capfd.readouterr().out
         assert "out\n" in out
         assert "\x1b" not in out
 
-    def test_not_used_without_terminal(self, capfd):
-        with mock.patch.object(util.display, 'can_show_window', return_value=False):
-            util.cmd(["sh", "-c", "echo out"], window_height=20)
+    def test_not_used_without_terminal(self, capfd, monkeypatch):
+        monkeypatch.setattr(util.display, 'can_show_window', lambda: False)
+        util.cmd(["sh", "-c", "echo out"], window_height=20)
         assert "out" in capfd.readouterr().out
 
-    def test_not_used_with_zero_height(self, capfd):
-        with mock.patch.object(util.display, 'can_show_window', return_value=True):
-            util.cmd(["sh", "-c", "echo out"], window_height=0)
+    def test_not_used_with_zero_height(self, capfd, show_window):
+        util.cmd(["sh", "-c", "echo out"], window_height=0)
         assert "out" in capfd.readouterr().out
 
-    def test_height_passed_to_window(self):
-        with mock.patch.object(util.display, 'can_show_window', return_value=True):
-            with mock.patch.object(util.display, 'OutputWindow', wraps=util.display.OutputWindow) as window:
-                util.cmd(["true"], window_height=5)
+    def test_height_passed_to_window(self, show_window):
+        with mock.patch.object(util.display, 'OutputWindow', wraps=util.display.OutputWindow) as window:
+            util.cmd(["true"], window_height=5)
         window.assert_called_once_with(5)
 
-    def test_not_used_with_capture(self):
-        with mock.patch.object(util.display, 'can_show_window', return_value=True):
-            out, _ = util.cmd(["echo", "hello"], capture="out", window_height=20)
+    def test_not_used_with_capture(self, show_window):
+        out, _ = util.cmd(["echo", "hello"], capture="out", window_height=20)
         assert b"hello" in out
 
-    def test_command_sees_terminal(self, capfd):
-        with mock.patch.object(util.display, 'can_show_window', return_value=True):
-            with pytest.raises(util.BuildError):
-                util.cmd(["sh", "-c", "test -t 1 && test -t 2 && echo istty; exit 1"], window_height=20)
+    def test_command_sees_terminal(self, capfd, show_window):
+        with pytest.raises(util.BuildError):
+            util.cmd(["sh", "-c", "test -t 1 && test -t 2 && echo istty; exit 1"], window_height=20)
         assert "istty" in capfd.readouterr().out
 
-    def test_pipe_fallback_without_pty(self, capfd):
-        with mock.patch.object(util.display, 'can_show_window', return_value=True):
-            with mock.patch.object(util, 'pty', None):
-                with pytest.raises(util.BuildError):
-                    util.cmd(["sh", "-c", "test -t 1 || echo notty; echo err >&2; exit 1"], window_height=20)
+    def test_pipe_fallback_without_pty(self, capfd, monkeypatch, show_window):
+        monkeypatch.setattr(util, 'pty', None)
+        with pytest.raises(util.BuildError):
+            util.cmd(["sh", "-c", "test -t 1 || echo notty; echo err >&2; exit 1"], window_height=20)
         out = capfd.readouterr().out
         assert "notty\n" in out
         assert "err\n" in out
+
+    def test_print_all_batches_keep_every_line(self, capfd):
+        window = util.display.OutputWindow(height=20)
+        window.write("".join("line{}\n".format(i) for i in range(2500)))
+        window.print_all()
+        assert capfd.readouterr().out.split() == ["line{}".format(i) for i in range(2500)]
 
     def test_window_carriage_return_overwrites_line(self):
         window = util.display.OutputWindow(height=20)
