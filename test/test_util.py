@@ -1253,6 +1253,24 @@ class TestCmdWindow:
         assert "line50\n" in out
         assert "err\n" in out
 
+    def test_legacy_windows_console_uses_live(self, capfd, monkeypatch):
+        monkeypatch.setattr(util.display.console, 'legacy_windows', True)
+        with util.display.OutputWindow(height=3) as window:
+            assert window.live.is_started
+            assert not window.thread.is_alive()
+            window.write("line1\n")
+        assert not window.live.is_started
+        assert "\x1b" not in capfd.readouterr().out
+
+    def test_legacy_windows_console_failure_prints_all_output(self, capfd, monkeypatch):
+        monkeypatch.setattr(util.display.console, 'legacy_windows', True)
+        with mock.patch.object(util.display, 'can_show_window', return_value=True):
+            with pytest.raises(util.BuildError):
+                util.cmd(["sh", "-c", "echo out; exit 1"], window_height=20)
+        out = capfd.readouterr().out
+        assert "out\n" in out
+        assert "\x1b" not in out
+
     def test_not_used_without_terminal(self, capfd):
         with mock.patch.object(util.display, 'can_show_window', return_value=False):
             util.cmd(["sh", "-c", "echo out"], window_height=20)

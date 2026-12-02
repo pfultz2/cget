@@ -1,6 +1,7 @@
 import re, threading
 
 from rich.console import Console
+from rich.live import Live
 from rich.padding import Padding
 from rich.progress import (
     Progress, BarColumn, DownloadColumn, TransferSpeedColumn,
@@ -69,7 +70,7 @@ def create_download_progress():
 
 
 def can_show_window():
-    return console.is_terminal and not console.is_dumb_terminal and not console.legacy_windows
+    return console.is_terminal and not console.is_dumb_terminal
 
 
 ERASE_BELOW = '\x1b[J'
@@ -92,13 +93,23 @@ class OutputWindow:
         self.drawn = 0
         self.stopped = threading.Event()
         self.thread = threading.Thread(target=self.refresh, daemon=True)
+        self.live = None
+        # Legacy Windows consoles don't support the escape codes that draw writes
+        if console.legacy_windows:
+            self.live = Live(get_renderable=self.render, console=console, transient=True, refresh_per_second=10)
 
     def __enter__(self):
-        console.show_cursor(False)
-        self.thread.start()
+        if self.live:
+            self.live.start()
+        else:
+            console.show_cursor(False)
+            self.thread.start()
         return self
 
     def __exit__(self, *args):
+        if self.live:
+            self.live.stop()
+            return
         self.stopped.set()
         self.thread.join()
         self.emit(self.move_to_top() + ERASE_BELOW)
