@@ -1,7 +1,6 @@
-import re
+import re, threading
 
 from rich.console import Console
-from rich.live import Live
 from rich.padding import Padding
 from rich.progress import (
     Progress, BarColumn, DownloadColumn, TransferSpeedColumn,
@@ -70,25 +69,63 @@ def create_download_progress():
 
 
 def can_show_window():
-    return console.is_terminal and not console.is_dumb_terminal
+    return console.is_terminal and not console.is_dumb_terminal and not console.legacy_windows
+
+
+ERASE_BELOW = '\x1b[J'
+# Terminals that support synchronized output show the redraw in one step; others ignore it
+BEGIN_SYNC = '\x1b[?2026h'
+END_SYNC = '\x1b[?2026l'
 
 
 class OutputWindow:
     indent = 4
+
+    refresh_interval = 0.1
 
     def __init__(self, height):
         self.height = height
         self.lines = []
         self.current = ''
         self.overwrite = False
-        self.live = Live(get_renderable=self.render, console=console, transient=True, refresh_per_second=10)
+        self.dirty = False
+        self.drawn = 0
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self.refresh, daemon=True)
 
     def __enter__(self):
-        self.live.start()
+        console.show_cursor(False)
+        self.thread.start()
         return self
 
     def __exit__(self, *args):
-        self.live.stop()
+        self.stopped.set()
+        self.thread.join()
+        self.emit(self.move_to_top() + ERASE_BELOW)
+        self.drawn = 0
+        console.show_cursor(True)
+
+    def refresh(self):
+        while not self.stopped.wait(self.refresh_interval):
+            if self.dirty: self.draw()
+
+    def emit(self, codes):
+        console.file.write(codes)
+        console.file.flush()
+
+    def move_to_top(self):
+        if self.drawn == 0: return '\r'
+        return '\r\x1b[{}A'.format(self.drawn)
+
+    def draw(self):
+        self.dirty = False
+        with console.capture() as capture:
+            console.print(self.render())
+        frame = capture.get()
+        # rich.live erases every line before redrawing, which flickers. The
+        # lines are padded to the full width, so they can be overwritten instead.
+        self.emit(BEGIN_SYNC + self.move_to_top() + frame + ERASE_BELOW + END_SYNC)
+        self.drawn = frame.count('\n')
 
     def terminal_size(self):
         return console.height, max(1, console.width - self.indent)
@@ -107,6 +144,7 @@ class OutputWindow:
                     self.current = ''
                     self.overwrite = False
                 self.current += part
+        self.dirty = True
 
     def all_lines(self):
         if self.current: return self.lines + [self.current]

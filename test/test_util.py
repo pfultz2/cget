@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import json
 import shutil
@@ -1193,13 +1194,54 @@ class TestCheckHashAdditional:
 
 @pytest.mark.skipif(os.name != 'posix', reason="posix only")
 class TestCmdWindow:
+    @staticmethod
+    def screen_lines(output):
+        """Replay terminal output and return the lines left on the screen."""
+        rows, row, col = [''], 0, 0
+        for m in re.finditer(r'\x1b\[([0-9;?]*)([A-Za-z])|\r|\n|[^\x1b\r\n]+', output):
+            token = m.group(0)
+            if token == '\r':
+                col = 0
+            elif token == '\n':
+                row, col = row + 1, 0
+                if row == len(rows): rows.append('')
+            elif m.group(2) == 'A':
+                row -= int(m.group(1) or 1)
+                assert row >= 0
+            elif m.group(2) == 'J':
+                rows[row] = rows[row][:col]
+                del rows[row + 1:]
+            elif not m.group(2):
+                rows[row] = rows[row][:col].ljust(col) + token + rows[row][col + len(token):]
+                col += len(token)
+        return [line.strip() for line in rows if line.strip()]
+
     def test_success_hides_output(self, capfd):
         with mock.patch.object(util.display, 'can_show_window', return_value=True):
-            result = util.cmd(["sh", "-c", "echo out; echo err >&2"], window_height=20)
+            with mock.patch.object(util.display.OutputWindow, 'refresh_interval', 0.01):
+                result = util.cmd(["sh", "-c", "echo out; echo err >&2; sleep 0.2"], window_height=20)
         assert result == (None, None)
         captured = capfd.readouterr()
-        assert "out" not in captured.out + captured.err
-        assert "err" not in captured.out + captured.err
+        assert "out" in captured.out
+        assert self.screen_lines(captured.out) == []
+        assert captured.err == ""
+
+    def test_window_redraws_in_place(self, capfd, monkeypatch):
+        monkeypatch.setattr(util.display.OutputWindow, 'refresh_interval', 60)
+        with util.display.OutputWindow(height=3) as window:
+            window.write("line1\nline2\n")
+            window.draw()
+            first = capfd.readouterr().out
+            window.write("line3\nline4\nline5")
+            window.draw()
+            second = capfd.readouterr().out
+        last = capfd.readouterr().out
+        assert self.screen_lines(first) == ["line1", "line2"]
+        assert self.screen_lines(first + second) == ["line3", "line4", "line5"]
+        assert self.screen_lines(first + second + last) == []
+        # Erasing lines before they are rewritten makes the window flicker
+        assert "\x1b[2K" not in first + second
+        assert "\x1b[J" not in second[:second.index("line5")]
 
     def test_failure_prints_all_output(self, capfd):
         script = "for i in $(seq 1 50); do echo line$i; done; echo err >&2; exit 1"
