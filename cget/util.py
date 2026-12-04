@@ -394,9 +394,11 @@ def cmd_window(args, env, height, **kwargs):
         if pty: child, output = popen_pty(args, window.terminal_size(), env=env, **kwargs)
         else: child, output = popen_pipe(args, env=env, **kwargs)
         decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+        if child.stdin is not None:
+            child.stdin.close()
         with output:
             for data in read_chunks(output):
-                window.write(decoder.decode(data))
+                window.write(data if isinstance(data, six.text_type) else decoder.decode(data))
         child.wait()
     if child.returncode != 0: window.print_all()
     return child.returncode
