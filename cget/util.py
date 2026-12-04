@@ -1,9 +1,12 @@
-import click, os, sys, shutil, json, six, hashlib, ssl, codecs, errno, struct, locale
+import click, os, sys, shutil, json, six, hashlib, ssl, codecs, errno, struct, locale, select, time
 
 try:
     import pty, fcntl, termios
 except ImportError:
     pty = None
+
+if os.name == 'nt':
+    import msvcrt, _winapi
 
 if sys.version_info[0] < 3:
     try:
@@ -377,16 +380,37 @@ def popen_pipe(args, **kwargs):
     child = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0, **kwargs)
     return child, child.stdout
 
-def read_chunks(f):
+def has_output(f, timeout):
+    if os.name != 'nt': return bool(select.select([f], [], [], timeout)[0])
+    # select doesn't support pipes on Windows
+    deadline = time.time() + timeout
     while True:
         try:
-            data = f.read(65536)
-        except OSError as e:
-            # Linux reports EIO on a pty once the child has closed its end
-            if e.errno != errno.EIO: raise
+            if _winapi.PeekNamedPipe(msvcrt.get_osfhandle(f.fileno()), 0)[0] > 0: return True
+        except OSError:
+            # The pipe is closed, so a read will report the end of the output
+            return True
+        if time.time() >= deadline: return False
+        time.sleep(0.01)
+
+def read_output(f, child):
+    while True:
+        # Checked before looking for output, so that once the command has
+        # exited everything it wrote is already available to read
+        exited = child.poll() is not None
+        if has_output(f, 0 if exited else 0.1):
+            try:
+                data = f.read(65536)
+            except OSError as e:
+                # Linux reports EIO on a pty once the child has closed its end
+                if e.errno != errno.EIO: raise
+                return
+            if not data: return
+            yield data
+        elif exited:
+            # A background process started by the command can keep the output
+            # open long after the command exits, so don't wait for it to close
             return
-        if not data: return
-        yield data
 
 def locale_codeset(env):
     for name in ('LC_ALL', 'LC_CTYPE', 'LANG'):
@@ -415,7 +439,7 @@ def cmd_window(args, env, height, **kwargs):
         if child.stdin is not None:
             child.stdin.close()
         with output:
-            for data in read_chunks(output):
+            for data in read_output(output, child):
                 window.write(data if isinstance(data, six.text_type) else decoder.decode(data))
         child.wait()
     if child.returncode != 0: window.print_all()

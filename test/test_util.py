@@ -6,6 +6,7 @@ import shutil
 import hashlib
 import tarfile
 import tempfile
+import time
 import zipfile
 from unittest import mock
 
@@ -1192,6 +1193,44 @@ class TestCheckHashAdditional:
 
 # ── cmd window ───────────────────────────────────────────────────────────────
 
+@pytest.fixture
+def show_window(monkeypatch):
+    monkeypatch.setattr(util.display, 'can_show_window', lambda: True)
+
+
+class TestCmdWindowBackgroundProcess:
+    # The command starts a helper that keeps the output open, prints, and exits
+    script = (
+        "import subprocess, sys\n"
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],"
+        " stdout=sys.stdout, stderr=sys.stderr)\n"
+        "for i in range(2000): print('line%d' % i)\n"
+        "sys.stdout.flush()\n"
+        "sys.exit({})\n"
+    )
+
+    @pytest.fixture(params=["pty", "pipe"])
+    def output_kind(self, request, monkeypatch, show_window):
+        if request.param == "pipe":
+            monkeypatch.setattr(util, 'pty', None)
+        elif util.pty is None:
+            pytest.skip("no pty support")
+
+    def test_returns_when_command_exits(self, output_kind):
+        start = time.time()
+        assert util.cmd([sys.executable, "-c", self.script.format(0)], window_height=20) == (None, None)
+        assert time.time() - start < 15
+
+    def test_failure_prints_output_written_before_exit(self, capfd, output_kind):
+        start = time.time()
+        with pytest.raises(util.BuildError):
+            util.cmd([sys.executable, "-c", self.script.format(1)], window_height=20)
+        assert time.time() - start < 15
+        out = capfd.readouterr().out
+        assert "line0\n" in out
+        assert "line1999\n" in out
+
+
 @pytest.mark.skipif(os.name != 'posix', reason="posix only")
 class TestCmdWindow:
     @staticmethod
@@ -1215,10 +1254,6 @@ class TestCmdWindow:
                 rows[row] = rows[row][:col].ljust(col) + token + rows[row][col + len(token):]
                 col += len(token)
         return [line.strip() for line in rows if line.strip()]
-
-    @pytest.fixture
-    def show_window(self, monkeypatch):
-        monkeypatch.setattr(util.display, 'can_show_window', lambda: True)
 
     def test_success_hides_output(self, capfd, monkeypatch, show_window):
         monkeypatch.setattr(util.display.OutputWindow, 'refresh_per_second', 100)
