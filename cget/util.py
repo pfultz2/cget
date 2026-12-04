@@ -1,4 +1,4 @@
-import click, os, sys, shutil, json, six, hashlib, ssl, codecs, errno, struct
+import click, os, sys, shutil, json, six, hashlib, ssl, codecs, errno, struct, locale
 
 try:
     import pty, fcntl, termios
@@ -388,12 +388,30 @@ def read_chunks(f):
         if not data: return
         yield data
 
+def locale_codeset(env):
+    for name in ('LC_ALL', 'LC_CTYPE', 'LANG'):
+        if env.get(name):
+            return locale.normalize(env[name]).partition('.')[2].partition('@')[0]
+    return ''
+
+def output_encoding(env):
+    # Console programs on Windows write in the console's output code page, even to a pipe
+    if os.name == 'nt': name = os.device_encoding(1) or locale.getpreferredencoding(False)
+    else: name = locale_codeset(env)
+    try:
+        encoding = codecs.lookup(name).name
+    except LookupError:
+        return 'utf-8'
+    # An ASCII locale says nothing about bytes above 127, which are most likely UTF-8
+    if encoding == 'ascii': return 'utf-8'
+    return encoding
+
 def cmd_window(args, env, height, **kwargs):
     with display.OutputWindow(height) as window:
         # A pty keeps the colors that tools only emit when writing to a terminal
         if pty: child, output = popen_pty(args, window.terminal_size(), env=env, **kwargs)
         else: child, output = popen_pipe(args, env=env, **kwargs)
-        decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+        decoder = codecs.getincrementaldecoder(output_encoding(env))(errors='replace')
         with output:
             for data in read_chunks(output):
                 window.write(decoder.decode(data))

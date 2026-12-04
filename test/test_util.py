@@ -1335,6 +1335,34 @@ class TestCmdWindow:
         assert "notty\n" in out
         assert "err\n" in out
 
+    @pytest.mark.parametrize("env,encoding", [
+        ({'LANG': 'en_US.UTF-8'}, 'utf-8'),
+        ({'LANG': 'fr_FR.ISO-8859-1'}, 'iso8859-1'),
+        ({'LANG': 'fr_FR'}, 'iso8859-1'),
+        ({'LANG': 'de_DE@euro'}, 'iso8859-15'),
+        ({'LANG': 'ja_JP.eucJP'}, 'euc_jp'),
+        ({'LANG': 'en_US.UTF-8', 'LC_CTYPE': 'ru_RU.KOI8-R'}, 'koi8-r'),
+        ({'LANG': 'en_US.UTF-8', 'LC_CTYPE': 'ru_RU.KOI8-R', 'LC_ALL': 'zh_CN.GBK'}, 'gbk'),
+        ({'LANG': 'fr_FR.ISO-8859-1', 'LC_ALL': ''}, 'iso8859-1'),
+        ({'LANG': 'C'}, 'utf-8'),
+        ({'LANG': 'POSIX'}, 'utf-8'),
+        ({'LANG': 'en_US.no-such-codeset'}, 'utf-8'),
+        ({}, 'utf-8'),
+    ])
+    def test_output_encoding_follows_command_locale(self, env, encoding):
+        assert util.output_encoding(env) == encoding
+
+    @pytest.mark.parametrize("locale_name,output", [
+        ('fr_FR.ISO-8859-1', r'caf\351'),
+        ('en_US.UTF-8', r'caf\303\251'),
+    ])
+    def test_output_decoded_with_command_locale(self, capfd, show_window, locale_name, output):
+        with pytest.raises(util.BuildError):
+            util.cmd(["sh", "-c", "printf '{}\\n'; exit 1".format(output)], env={'LC_ALL': locale_name}, window_height=20)
+        out = capfd.readouterr().out
+        assert "café\n" in out
+        assert "�" not in out
+
     def test_print_all_batches_keep_every_line(self, capfd):
         window = util.display.OutputWindow(height=20)
         window.write("".join("line{}\n".format(i) for i in range(2500)))
