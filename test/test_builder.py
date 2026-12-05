@@ -620,6 +620,20 @@ class TestBuildAdditional:
             b.build(cwd="/some/dir")
             assert mock_cmake.call_args[1].get('cwd') == "/some/dir"
 
+    @pytest.mark.parametrize("verbose", [False, True])
+    def test_output_window_disabled_when_verbose(self, tmp_path, verbose):
+        prefix = MockPrefix(str(tmp_path), verbose=verbose)
+        top = str(tmp_path / "top")
+        os.makedirs(top)
+        b = Builder(prefix, top)
+
+        with mock.patch.object(b, 'cmake') as mock_cmake:
+            height = 0 if verbose else 20
+            b.configure(str(tmp_path))
+            assert mock_cmake.call_args[1].get('window_height') == height
+            b.build()
+            assert mock_cmake.call_args[1].get('window_height') == height
+
     def test_build_verbose_makefile_adds_verbose_flag(self, tmp_path):
         prefix = MockPrefix(str(tmp_path), verbose=True)
         top = str(tmp_path / "top")

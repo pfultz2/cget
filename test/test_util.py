@@ -1,10 +1,12 @@
 import os
+import re
 import sys
 import json
 import shutil
 import hashlib
 import tarfile
 import tempfile
+import time
 import zipfile
 from unittest import mock
 
@@ -1187,6 +1189,245 @@ class TestCheckHashAdditional:
         f.write_bytes(b"test")
         h = hashlib.sha256(b"test").hexdigest()
         assert util.check_hash(str(f), "SHA256:" + h) is True
+
+
+# ── cmd window ───────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def show_window(monkeypatch):
+    monkeypatch.setattr(util.display, 'can_show_window', lambda: True)
+
+
+class TestCmdWindowBackgroundProcess:
+    # The command starts a helper that keeps the output open, prints, and exits
+    script = (
+        "import subprocess, sys\n"
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],"
+        " stdout=sys.stdout, stderr=sys.stderr)\n"
+        "for i in range(2000): print('line%d' % i)\n"
+        "sys.stdout.flush()\n"
+        "sys.exit({})\n"
+    )
+
+    @pytest.fixture(params=["pty", "pipe"])
+    def output_kind(self, request, monkeypatch, show_window):
+        if request.param == "pipe":
+            monkeypatch.setattr(util, 'pty', None)
+        elif util.pty is None:
+            pytest.skip("no pty support")
+
+    def test_returns_when_command_exits(self, output_kind):
+        start = time.time()
+        assert util.cmd([sys.executable, "-c", self.script.format(0)], window_height=20) == (None, None)
+        assert time.time() - start < 15
+
+    def test_failure_prints_output_written_before_exit(self, capfd, output_kind):
+        start = time.time()
+        with pytest.raises(util.BuildError):
+            util.cmd([sys.executable, "-c", self.script.format(1)], window_height=20)
+        assert time.time() - start < 15
+        out = capfd.readouterr().out
+        assert "line0\n" in out
+        assert "line1999\n" in out
+
+
+@pytest.mark.skipif(os.name != 'posix', reason="posix only")
+class TestCmdWindow:
+    @staticmethod
+    def screen_lines(output):
+        """Replay terminal output and return the lines left on the screen."""
+        rows, row, col = [''], 0, 0
+        for m in re.finditer(r'\x1b\[([0-9;?]*)([A-Za-z])|\r|\n|[^\x1b\r\n]+', output):
+            token = m.group(0)
+            if token == '\r':
+                col = 0
+            elif token == '\n':
+                row, col = row + 1, 0
+                if row == len(rows): rows.append('')
+            elif m.group(2) == 'A':
+                row -= int(m.group(1) or 1)
+                assert row >= 0
+            elif m.group(2) == 'J':
+                rows[row] = rows[row][:col]
+                del rows[row + 1:]
+            elif not m.group(2):
+                rows[row] = rows[row][:col].ljust(col) + token + rows[row][col + len(token):]
+                col += len(token)
+        return [line.strip() for line in rows if line.strip()]
+
+    def test_success_hides_output(self, capfd, monkeypatch, show_window):
+        monkeypatch.setattr(util.display.OutputWindow, 'refresh_per_second', 100)
+        result = util.cmd(["sh", "-c", "echo out; echo err >&2; sleep 0.2"], window_height=20)
+        assert result == (None, None)
+        captured = capfd.readouterr()
+        assert "out" in captured.out
+        assert self.screen_lines(captured.out) == []
+        assert captured.err == ""
+
+    def test_window_redraws_in_place(self, capfd, monkeypatch):
+        monkeypatch.setattr(util.display.OutputWindow, 'refresh_per_second', 0.01)
+        with util.display.OutputWindow(height=3) as window:
+            assert isinstance(window.live, util.display.AnsiLive)
+            window.write("line1\nline2\n")
+            window.live.refresh()
+            first = capfd.readouterr().out
+            window.write("line3\nline4\nline5")
+            window.live.refresh()
+            second = capfd.readouterr().out
+        last = capfd.readouterr().out
+        assert self.screen_lines(first) == ["line1", "line2"]
+        assert self.screen_lines(first + second) == ["line3", "line4", "line5"]
+        assert self.screen_lines(first + second + last) == []
+        # Erasing lines before they are rewritten makes the window flicker
+        assert "\x1b[2K" not in first + second
+        assert "\x1b[J" not in second[:second.index("line5")]
+
+    def ansi_live(self, lines, **kwargs):
+        return util.display.AnsiLive(get_renderable=lambda: "\n".join(lines), console=util.display.console,
+                                     refresh_per_second=0.01, **kwargs)
+
+    def test_ansi_live_covers_longer_lines(self, capfd):
+        lines = ["a long line", "second"]
+        with self.ansi_live(lines, transient=True) as live:
+            live.refresh()
+            lines[:] = ["short"]
+            live.refresh()
+            assert self.screen_lines(capfd.readouterr().out) == ["short"]
+
+    def test_ansi_live_skips_unchanged_frame(self, capfd):
+        with self.ansi_live(["line"], transient=True) as live:
+            live.refresh()
+            capfd.readouterr()
+            live.refresh()
+            assert capfd.readouterr().out == ""
+
+    def test_ansi_live_transient_removes_output(self, capfd):
+        with self.ansi_live(["line"], transient=True) as live:
+            live.refresh()
+        assert self.screen_lines(capfd.readouterr().out) == []
+
+    def test_ansi_live_keeps_output_when_not_transient(self, capfd):
+        lines = ["first"]
+        with self.ansi_live(lines) as live:
+            live.refresh()
+            lines[:] = ["last"]
+        assert self.screen_lines(capfd.readouterr().out) == ["last"]
+
+    def test_failure_prints_all_output(self, capfd, show_window):
+        script = "for i in $(seq 1 50); do echo line$i; done; echo err >&2; exit 1"
+        with pytest.raises(util.BuildError, match="Command failed"):
+            util.cmd(["sh", "-c", script], window_height=20)
+        out = capfd.readouterr().out
+        assert "line1\n" in out
+        assert "line50\n" in out
+        assert "err\n" in out
+
+    def test_legacy_windows_console_uses_live(self, capfd, monkeypatch):
+        monkeypatch.setattr(util.display.console, 'legacy_windows', True)
+        with util.display.OutputWindow(height=3) as window:
+            assert isinstance(window.live, util.display.Live)
+            assert window.live.is_started
+            window.write("line1\n")
+        assert not window.live.is_started
+        assert "\x1b" not in capfd.readouterr().out
+
+    def test_legacy_windows_console_failure_prints_all_output(self, capfd, monkeypatch, show_window):
+        monkeypatch.setattr(util.display.console, 'legacy_windows', True)
+        with pytest.raises(util.BuildError):
+            util.cmd(["sh", "-c", "echo out; exit 1"], window_height=20)
+        out = capfd.readouterr().out
+        assert "out\n" in out
+        assert "\x1b" not in out
+
+    def test_not_used_without_terminal(self, capfd, monkeypatch):
+        monkeypatch.setattr(util.display, 'can_show_window', lambda: False)
+        util.cmd(["sh", "-c", "echo out"], window_height=20)
+        assert "out" in capfd.readouterr().out
+
+    def test_not_used_with_zero_height(self, capfd, show_window):
+        util.cmd(["sh", "-c", "echo out"], window_height=0)
+        assert "out" in capfd.readouterr().out
+
+    def test_height_passed_to_window(self, show_window):
+        with mock.patch.object(util.display, 'OutputWindow', wraps=util.display.OutputWindow) as window:
+            util.cmd(["true"], window_height=5)
+        window.assert_called_once_with(5)
+
+    def test_not_used_with_capture(self, show_window):
+        out, _ = util.cmd(["echo", "hello"], capture="out", window_height=20)
+        assert b"hello" in out
+
+    def test_command_sees_terminal(self, capfd, show_window):
+        with pytest.raises(util.BuildError):
+            util.cmd(["sh", "-c", "test -t 1 && test -t 2 && echo istty; exit 1"], window_height=20)
+        assert "istty" in capfd.readouterr().out
+
+    def test_pipe_fallback_without_pty(self, capfd, monkeypatch, show_window):
+        monkeypatch.setattr(util, 'pty', None)
+        with pytest.raises(util.BuildError):
+            util.cmd(["sh", "-c", "test -t 1 || echo notty; echo err >&2; exit 1"], window_height=20)
+        out = capfd.readouterr().out
+        assert "notty\n" in out
+        assert "err\n" in out
+
+    @pytest.mark.parametrize("env,encoding", [
+        ({'LANG': 'en_US.UTF-8'}, 'utf-8'),
+        ({'LANG': 'fr_FR.ISO-8859-1'}, 'iso8859-1'),
+        ({'LANG': 'fr_FR'}, 'iso8859-1'),
+        ({'LANG': 'de_DE@euro'}, 'iso8859-15'),
+        ({'LANG': 'ja_JP.eucJP'}, 'euc_jp'),
+        ({'LANG': 'en_US.UTF-8', 'LC_CTYPE': 'ru_RU.KOI8-R'}, 'koi8-r'),
+        ({'LANG': 'en_US.UTF-8', 'LC_CTYPE': 'ru_RU.KOI8-R', 'LC_ALL': 'zh_CN.GBK'}, 'gbk'),
+        ({'LANG': 'fr_FR.ISO-8859-1', 'LC_ALL': ''}, 'iso8859-1'),
+        ({'LANG': 'C'}, 'utf-8'),
+        ({'LANG': 'POSIX'}, 'utf-8'),
+        ({'LANG': 'en_US.no-such-codeset'}, 'utf-8'),
+        ({}, 'utf-8'),
+    ])
+    def test_output_encoding_follows_command_locale(self, env, encoding):
+        assert util.output_encoding(env) == encoding
+
+    @pytest.mark.parametrize("locale_name,output", [
+        ('fr_FR.ISO-8859-1', r'caf\351'),
+        ('en_US.UTF-8', r'caf\303\251'),
+    ])
+    def test_output_decoded_with_command_locale(self, capfd, show_window, locale_name, output):
+        with pytest.raises(util.BuildError):
+            util.cmd(["sh", "-c", "printf '{}\\n'; exit 1".format(output)], env={'LC_ALL': locale_name}, window_height=20)
+        out = capfd.readouterr().out
+        assert "café\n" in out
+        assert "�" not in out
+
+    def test_print_all_batches_keep_every_line(self, capfd):
+        window = util.display.OutputWindow(height=20)
+        window.write("".join("line{}\n".format(i) for i in range(2500)))
+        window.print_all()
+        assert capfd.readouterr().out.split() == ["line{}".format(i) for i in range(2500)]
+
+    def test_window_carriage_return_overwrites_line(self):
+        window = util.display.OutputWindow(height=20)
+        window.write("10%\r50%")
+        assert window.all_lines() == ["50%"]
+        window.write("\r100%\r")
+        window.write("\ndone\r\n")
+        assert window.all_lines() == ["100%", "done"]
+
+    def test_window_keeps_colors(self):
+        window = util.display.OutputWindow(height=20)
+        window.write("\x1b[31merror\x1b[0m: bad\x1b[K\n")
+        text = window.render().renderable
+        assert text.plain == "error: bad"
+        assert text.spans[0].style.color.number == 1
+
+    def test_window_renders_last_lines(self):
+        window = util.display.OutputWindow(height=3)
+        for i in range(10):
+            window.write("line{}\n".format(i))
+        window.write("partial")
+        with util.display.console.capture() as capture:
+            util.display.console.print(window.render())
+        lines = capture.get().split()
+        assert lines == ["line8", "line9", "partial"]
 
 
 # ── Commander (additional) ──────────────────────────────────────────────────

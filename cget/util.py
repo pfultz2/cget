@@ -1,4 +1,12 @@
-import click, os, sys, shutil, json, six, hashlib, ssl
+import click, os, sys, shutil, json, six, hashlib, ssl, codecs, errno, struct, locale, select, time
+
+try:
+    import pty, fcntl, termios
+except ImportError:
+    pty = None
+
+if os.name == 'nt':
+    import msvcrt, _winapi
 
 if sys.version_info[0] < 3:
     try:
@@ -355,16 +363,103 @@ def yield_from(f):
         return flat(f(*args, **kwargs))
     return g
 
-def cmd(args, env=None, capture=None, **kwargs):
+def popen_pty(args, size, **kwargs):
+    master, slave = pty.openpty()
+    try:
+        rows, columns = size
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, columns, 0, 0))
+        child = subprocess.Popen(args, stdout=slave, stderr=slave, **kwargs)
+    except:
+        os.close(master)
+        raise
+    finally:
+        os.close(slave)
+    return child, os.fdopen(master, 'rb', buffering=0)
+
+def popen_pipe(args, **kwargs):
+    child = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0, **kwargs)
+    return child, child.stdout
+
+def has_output(f, timeout):
+    if os.name != 'nt': return bool(select.select([f], [], [], timeout)[0])
+    # select doesn't support pipes on Windows
+    deadline = time.time() + timeout
+    while True:
+        try:
+            if _winapi.PeekNamedPipe(msvcrt.get_osfhandle(f.fileno()), 0)[0] > 0: return True
+        except OSError:
+            # The pipe is closed, so a read will report the end of the output
+            return True
+        if time.time() >= deadline: return False
+        time.sleep(0.01)
+
+def read_output(f, child):
+    while True:
+        # Checked before looking for output, so that once the command has
+        # exited everything it wrote is already available to read
+        exited = child.poll() is not None
+        if has_output(f, 0 if exited else 0.1):
+            try:
+                data = f.read(65536)
+            except OSError as e:
+                # Linux reports EIO on a pty once the child has closed its end
+                if e.errno != errno.EIO: raise
+                return
+            if not data: return
+            yield data
+        elif exited:
+            # A background process started by the command can keep the output
+            # open long after the command exits, so don't wait for it to close
+            return
+
+def locale_codeset(env):
+    for name in ('LC_ALL', 'LC_CTYPE', 'LANG'):
+        if env.get(name):
+            return locale.normalize(env[name]).partition('.')[2].partition('@')[0]
+    return ''
+
+def output_encoding(env):
+    # Console programs on Windows write in the console's output code page, even to a pipe
+    if os.name == 'nt': name = os.device_encoding(1) or locale.getpreferredencoding(False)
+    else: name = locale_codeset(env)
+    try:
+        encoding = codecs.lookup(name).name
+    except LookupError:
+        return 'utf-8'
+    # An ASCII locale says nothing about bytes above 127, which are most likely UTF-8
+    if encoding == 'ascii': return 'utf-8'
+    return encoding
+
+def cmd_window(args, env, height, **kwargs):
+    with display.OutputWindow(height) as window:
+        # A pty keeps the colors that tools only emit when writing to a terminal
+        if pty: child, output = popen_pty(args, window.terminal_size(), env=env, **kwargs)
+        else: child, output = popen_pipe(args, env=env, **kwargs)
+        decoder = codecs.getincrementaldecoder(output_encoding(env))(errors='replace')
+        if child.stdin is not None:
+            child.stdin.close()
+        with output:
+            for data in read_output(output, child):
+                window.write(data if isinstance(data, six.text_type) else decoder.decode(data))
+        child.wait()
+    if child.returncode != 0: window.print_all()
+    return child.returncode
+
+def cmd(args, env=None, capture=None, window_height=0, **kwargs):
     e = merge(os.environ, env)
-    c = capture or ''
-    stdout = None
-    stderr = None
-    if c == 'out' or c == 'all': stdout = subprocess.PIPE
-    if c == 'err' or c == 'all': stderr = subprocess.PIPE
-    child = subprocess.Popen(args, stdout=stdout, stderr=stderr, env=e, **kwargs)
-    out = child.communicate()
-    if child.returncode != 0:
+    out = (None, None)
+    if window_height > 0 and not capture and display.can_show_window():
+        returncode = cmd_window(args, e, window_height, **kwargs)
+    else:
+        c = capture or ''
+        stdout = None
+        stderr = None
+        if c == 'out' or c == 'all': stdout = subprocess.PIPE
+        if c == 'err' or c == 'all': stderr = subprocess.PIPE
+        child = subprocess.Popen(args, stdout=stdout, stderr=stderr, env=e, **kwargs)
+        out = child.communicate()
+        returncode = child.returncode
+    if returncode != 0:
         raise BuildError(msg='Command failed: ' + str(args), data=e)
     return out
 
